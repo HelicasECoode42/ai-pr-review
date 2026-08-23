@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -584,6 +585,7 @@ def review_with_ai(
     grounded_missing_evidence_followup: bool = False,
     raw_discovery: bool = False,
     repository_index_enabled: bool = False,
+    project_root: Path | None = None,
 ) -> ReviewReport:
     try:
         grounded_route = follow_changes and not two_stage and (
@@ -604,6 +606,7 @@ def review_with_ai(
             pr, files, include_context_pack=not follow_changes,
             allow_remote_file_fetch=not follow_changes,
             max_documentation_tokens=documentation_patch_tokens,
+            project_root=project_root,
         )
         if grounded_route:
             from src.reviewer.critic import GroundedCriticBudget
