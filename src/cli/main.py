@@ -11,6 +11,7 @@ from src.github.client import GitHubApiError, GitHubClient
 from src.utils.config import detect_output_language, get_settings
 
 app = typer.Typer(help="AI assisted GitHub Pull Request review tool.")
+commands_app = typer.Typer(help="Local-first and repository setup commands.")
 console = Console()
 
 
@@ -19,7 +20,7 @@ class OutputLanguage(str, Enum):
     ZH = "zh"
 
 
-@app.command("local")
+@commands_app.command("local")
 def review_local(
     staged: bool = typer.Option(False, "--staged", help="Force review of the staged diff."),
     base: str | None = typer.Option(None, "--base", help="Base branch/ref for branch diff."),
@@ -125,9 +126,8 @@ def review_local(
         console.print("[dim]Use --output report.md to keep the long Markdown/JSON artifacts.[/dim]")
 
 
-@app.command("pr")
+@commands_app.command("pr")
 def review_pr_url(
-    ctx: typer.Context,
     url: str = typer.Argument(..., help="GitHub Pull Request URL."),
     output: Path | None = typer.Option(None, "--output", "-o"),
     use_ai: bool = typer.Option(True, "--ai/--no-ai"),
@@ -141,14 +141,13 @@ def review_pr_url(
     except LocalReviewError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=2) from exc
-    ctx.invoke(
-        analyze,
-        repo=repo,
-        pr_number=number,
-        output=output,
-        use_ai=use_ai,
-        agent_mode=agent_mode,
-    )
+    cmd_args = [repo, str(number), "--agent-mode", agent_mode]
+    if output is not None:
+        cmd_args.extend(["--output", str(output)])
+    cmd_args.append("--ai" if use_ai else "--no-ai")
+    from typer.main import get_command
+
+    get_command(app).main(args=cmd_args, standalone_mode=False)
 
 
 def _warn_step_summary_failure(report, exc: Exception) -> str:
@@ -677,5 +676,19 @@ def analyze(
         raise typer.Exit(code=0)
 
 
+_SUBCOMMANDS = frozenset({"local", "pr"})
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Dispatch `local`/`pr` subcommands while keeping `OWNER/REPO PR_NUMBER` intact."""
+    import sys
+
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args and args[0] in _SUBCOMMANDS:
+        commands_app(args=args)
+    else:
+        app(args=args)
+
+
 if __name__ == "__main__":
-    app()
+    main()
