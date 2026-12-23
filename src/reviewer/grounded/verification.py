@@ -81,10 +81,17 @@ def request_verdicts(run: GroundedRun):
     verify_force_final = False
     verify_budget = max(1, run.verify_rounds)
     for round_index in range(verify_budget):
+        # Prefix-cache layout: static addendum + diff + append-only frozen
+        # evidence first; dynamic per-run/per-round blocks (candidates, intent
+        # plan, round notices) at the tail.
         prompt = (run.prompt_addendum + "\n" if run.prompt_addendum else "")
-        prompt += json.dumps({"candidates": [{"candidate_id": index,
-                  "candidate": s.model_dump(mode="json")} for index, s in run.eligible]}, ensure_ascii=False)
-        prompt += "\n## Changed diff\n" + run.diff_text + "\n## Frozen repository evidence\n" + run.bundle.render()
+        prompt += "## Changed diff\n" + run.diff_text
+        prompt += "\n## Frozen repository evidence\n" + run.bundle.render()
+        prompt += "\n## Candidates\n" + json.dumps(
+            {"candidates": [{"candidate_id": index, "candidate": s.model_dump(mode="json")}
+                            for index, s in run.eligible]},
+            ensure_ascii=False,
+        )
         prompt += (
             "\n## Intent hypotheses (untrusted, evidence-linked annotations only)\n"
             + json.dumps(run.intent_plan, ensure_ascii=False)
@@ -267,7 +274,20 @@ def request_verdicts(run: GroundedRun):
                     continue
                 verify_force_final = True
                 _record_intent_error(run.intent_plan, "verification_no_new_evidence")
-                if round_index < verify_budget - 1:
+                eligible_ids = {i for i, _ in run.eligible}
+                inline_items = response.get("items")
+                has_complete_verdicts = (
+                    isinstance(inline_items, list)
+                    and len(inline_items) > 0
+                    and {
+                        item.get("candidate_id")
+                        for item in inline_items
+                        if isinstance(item, dict)
+                        and not isinstance(item.get("candidate_id"), bool)
+                        and isinstance(item.get("candidate_id"), int)
+                    } == eligible_ids
+                )
+                if not has_complete_verdicts and round_index < verify_budget - 1:
                     continue
             elif requested:
                 request_status = (
