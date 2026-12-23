@@ -1,74 +1,58 @@
 # AI PR Review
 
-把 PR diff 变成**可追溯**的审查结论：发现候选 → 取证 → **机械核验** → 判定 → 发布。
-本地优先，CI 用影子模式。**AI 辅助人工 Review，不替代人。**
+**把 PR diff 变成可证伪、省 Token、能落地 CI 的审查结论。**
 
-- **规范约束**（唯一来源）：[docs/HARNESS.md](docs/HARNESS.md)
-- **当前执行与验收**：[docs/review-v2-development.md](docs/review-v2-development.md)
-- **带日期的状态与实测边界**：[docs/STATE.md](docs/STATE.md)
-- **端到端故障与恢复矩阵**：[docs/failure-recovery-matrix.md](docs/failure-recovery-matrix.md)
-- **我们强在哪、为什么**：[docs/ADVANTAGES.md](docs/ADVANTAGES.md)
-- **开发过程记录**：[HANDOFF.md](HANDOFF.md)（非规范）
+大多数“会读 diff 的 AI 审阅工具”有三个硬伤：**误报靠模型嘴硬、大 PR 反复喂全量 diff 烧 Token、代码改了文档却悄悄漂移**。本项目用一套确定性工程层解决这三件事——**发现候选 → 局部取证 → 机械核验 → 判定 → 发布**，AI 辅助人工 Review，不替代人。
+
+```bash
+ai-pr-review local                                  # push 前本地自检（无需 GitHub PR/token）
+ai-pr-review pr https://github.com/OWNER/REPO/pull/123
+ai-pr-review install OWNER/REPO                     # 一键把 pinned reusable workflow 装进任意仓库
+```
 
 ---
 
-## 它怎么工作
+## 核心亮点与实测数据
+
+| 核心矛盾 | 做法 | 实测结果（离线确定性证据） |
+|---|---|---|
+| **模型误报、等价改写也喊 bug** | `witness_eval` 机械核验链（AST 白名单、无 `exec`）：**能在契约域内算出 base vs head 反例见证才允许 `confirmed`** | 离线门禁 `criteria_gate.py` 必过；等价改写（如 `0<=i<n` ↔ `i<0 or i>=n`）机械上无法误报；错误识别基线 `0.50 → 1.00`（[报告](https://github.com/HelicasECoode42/ai-pr-review/blob/df397d5/docs/evaluation/identification-baseline.md)） |
+| **大 PR 反复喂全量 diff 极耗 Token** | `two_stage.py` 按 hotspot 局部切片（#49）+ 超大 PR 按 `ReviewUnit` 分片独立预算 + 发送前累计 UTF-8 字节硬上界 | 不再每轮重复塞入整份 diff；报告精确列出每个 hunk 的 `complete / partial / omitted` 与缓存命中率 |
+| **代码改了、文档路径/契约悄悄断链** | `src/doc_drift/` 仓库主 Agent + PR 拆解子 Agent（#50）：增量维护 `repo_map` & `doc_index`，无漂移 **0 LLM 调用退出**，确定性重命名直接生成 0-LLM 最小补丁并过 `git apply --check` | **20-PR 回放**：`sgl-project/sglang-omni` 1.08M → **0.0** tok/PR（20/20 0-LLM 退出，并在 `HEAD` 捕获 `docs/cookbook/fun_asr.md:64` 真实断链）；`TechDebtMCP` 72.9k → **0.0**；本仓 286k → **115**（**-99.96%**）（[详情](docs/evaluation/doc-drift-issue-50-2026-12-23.md)） |
+| **难接入、难审计** | 单条 `ai-pr-review install OWNER/REPO` 自动锁 SHA、写 Secret、开 PR 接入 reusable workflow；默认影子模式只发 1 条可更新 summary | 每条结论留 `filter_verdicts` + `criteria_version` + `evidence` 原文引文；PR 作者可用 `/ai-review dismiss` 驳回 |
+
+> 注：以上 doc-drift 回放为离线确定性实测（`cl100k_base` tokenizer + Git 快照 + 只读 `git apply --check`），未发起在线 LLM 调用或自动提上游 PR。
+
+---
+
+## 系统架构
 
 ```mermaid
 flowchart TD
-    A[GitHub PR / 本地 range] --> B[冻结输入<br/>base SHA + head SHA + diff + inventory]
-    B --> C{预算能否装下 diff?}
-    C -- 能 --> D[一次审查<br/>patch 上下文 + 证据包]
-    C -- 不能 --> E[按语义单元分片<br/>ReviewUnit 至上限<br/>受限并发 · 顺序确定]
-    D --> F[发现 discovery<br/>候选 + 触发/预期/实际]
+    A["GitHub PR / 本地 git diff"] --> B["冻结输入<br/>base SHA · head SHA · diff · inventory"]
+    B --> C{"预算内?"}
+    C -- 是 --> D["单阶段 / Hotspot 切片<br/>two_stage.py"]
+    C -- 否 --> E["ReviewUnit 分片<br/>独立预算 · 受限并发"]
+    D --> F["Discovery 发现候选"]
     E --> F
-    F --> G[取证 retrieval<br/>定义 · 调用方 · 契约]
-    G --> H[核验过滤器链]
-    H --> I[判定与路由]
-    I --> J[发布<br/>summary + 可选行内评论]
-    H -.-> K[(判定记录<br/>filter_verdicts + criteria_version)]
+    F --> G["Retrieval 取证<br/>定义 · 调用方 · 契约"]
+    G --> H["机械核验链<br/>chain_completeness → source_provenance → witness_eval"]
+    H --> I["判定 & 发布<br/>summary + 可选行内评论"]
+    B --> J["Doc-Drift 旁路 (#50)<br/>repo_map + doc_index 机械交叉校验"]
+    J --> K["无漂移 0-LLM 退出<br/>有漂移生成最小 verified patch"]
 ```
 
-### 核验过滤器链 —— 与"会读 diff 的模型"的根本差别
+### 为什么不是“套壳 Prompt”？
 
-```mermaid
-flowchart LR
-    A[候选 confirmed] --> B{chain_completeness<br/>行为链字段齐全?}
-    B -- 否 --> X[needs_context]
-    B -- 是 --> C{source_provenance<br/>引文来自已发送文本<br/>且与快照逐字一致?}
-    C -- 否 --> X
-    C -- 是 --> D{witness_eval<br/>求值 base vs head}
-    D -- 找到见证 --> E{契约域检查<br/>见证输入合法?}
-    D -- 域内无差异 --> X
-    E -- 越界 --> X
-    E -- 合法 --> F[发布<br/>带见证]
-```
-
-- `witness_eval` **实际求值**（AST 白名单、无 exec、域与步数预算）：**能证伪才发布**。
-- 等价改写（`0<=i<n` ↔ `i<0 or i>=n`）在 32 个赋值上找不到见证 → **机械上无法 confirmed**。
-- 见证若越出声明的契约域（如 `count:int` 却用 `None`）→ **不算见证**。
-- 每条候选留下 `filter_verdicts`（过滤器名 + 通过与否 + 理由），报告带 `criteria_version`。
-
-### 大 diff 怎么处理
-
-```mermaid
-flowchart LR
-    A[13 万 tokens 窗口] --> B[原始 diff 可能 59 万 tokens]
-    B --> C[默认: 按 hunk 记账<br/>complete/partial/omitted]
-    B --> D[超大: ReviewUnit 分片<br/>每单元独立预算]
-    C --> E[报告: 这次到底看了多少]
-    D --> E
-```
-
-### 省 Token 与文档漂移核验
-
-- **Hotspot 局部切片（#49）**：`src/reviewer/two_stage.py` + `src/analyzer/context_builder.py` 在精审阶段只送对应热点切片，不再每轮重复塞入整份 diff。
-- **文档漂移核验与最小补丁（#50）**：`src/doc_drift/` 提供 repo/doc 索引（`repo_agent.py`）、PR 子 Agent 拆解（`pr_subagent.py`）、机械匹配（`matcher.py`）和最小 patch 生成（`patcher.py`），并附离线回放脚本 `scripts/doc_drift_replay.py`。
-- **本地优先 & 一键部署**：支持 `ai-pr-review local`（免 PR 自检）、`ai-pr-review pr <url>` 和 `ai-pr-review install OWNER/REPO`（自动锁 SHA、写 Secret、开 PR 接入 reusable workflow）。
+- **证据与引文校验（`source_provenance`）**：模型引用的原文必须逐字出现在本次实际发送的快照里，杜绝幻觉引用。
+- **契约域见证（`witness_eval`）**：找不到合法输入反例的候选自动降级为 `needs_context`（保留可见，不静默丢弃，也不冒充 `confirmed`）。
+- **无漂移零成本退出（`src/doc_drift/`）**：`repo_map.json` 紧凑视图控制在 ~1.1–1.8k tokens；只有确定性匹配命中真实断链才切出最小 Markdown 章节窗口。
 
 ---
 
-## 快速开始（本地）
+## 快速开始
+
+### 1. 安装与本地自检
 
 ```bash
 git clone https://github.com/HelicasECoode42/ai-pr-review.git && cd ai-pr-review
@@ -81,32 +65,21 @@ REVIEW_MODEL=deepseek-v4-flash
 GITHUB_TOKEN=ghp_...
 ENV
 
-uv run python -m src.cli.main OWNER/REPO 123 --output reports/pr-review.md
-uv run python -m src.cli.main OWNER/REPO 123 --no-ai      # 只跑规则，不调模型
+ai-pr-review local --ai --output reports/local.md      # 审本地 diff
+ai-pr-review pr https://github.com/OWNER/REPO/pull/123  # 贴 PR 链接直接审（token 失效自动回退 gh auth token）
+uv run python -m src.cli.main OWNER/REPO 123 --no-ai    # 纯规则模式（无 API key 自动降级）
 ```
 
-没有 API key 时**自动降级为规则模式**并在报告里说明，不会静默失败。
-
-### 本地日常审查 & 一键部署（无需手动写 YAML）
+### 2. 一键接入 GitHub Actions
 
 ```bash
-# 1. 本地审当前仓库 diff（staged 或相对 main 分支，无需 GitHub PR/token）
-ai-pr-review local
-ai-pr-review local --ai --output reports/local.md
-
-# 2. 直接贴 GitHub PR 链接审查（token 失效时自动回退到 gh auth token）
-ai-pr-review pr https://github.com/OWNER/REPO/pull/123
-
-# 3. 一键把 reusable workflow + Secrets 装进任意有写权限的仓库（默认开 PR，不直推 main）
-ai-pr-review install OWNER/REPO --dry-run   # 先预览生成的工作流
+ai-pr-review install OWNER/REPO --dry-run   # 预览生成的 workflow
 ai-pr-review install OWNER/REPO             # 自动锁最新 SHA、写 Secret、开 PR
-ai-pr-review install OWNER/REPO --direct    # 直接提交到目标仓默认分支
 ```
 
-## 放进别人的 CI（reusable workflow）
+也支持手动粘贴 reusable workflow：
 
 ```yaml
-# .github/workflows/ai-review.yml —— 放在你的仓库
 name: AI PR Review
 on:
   pull_request:
@@ -118,113 +91,50 @@ jobs:
       pull-requests: write
     uses: HelicasECoode42/ai-pr-review/.github/workflows/ai-pr-review-reusable.yml@main
     with:
-      reviewer_ref: "<tag 或 40 位 SHA>"   # 建议固定版本
+      reviewer_ref: "<tag 或 40 位 SHA>"
       language: auto
-      post_inline: false                    # 默认只发一条可更新的 summary
-      max_input_token_upper_bound: 200000 # UTF-8 bytes, cumulative across model calls
-      strategy_policy_store_dir: ""        # 可选：调用方工作区内已持久化的策略目录；留空使用 baseline
+      post_inline: false
+      max_input_token_upper_bound: 200000
+      strategy_policy_store_dir: ""
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}   # 用你自己的 key
-```
-
-```mermaid
-sequenceDiagram
-    participant PR as Pull Request
-    participant CI as Caller CI（你的仓库）
-    participant RW as ai-pr-review@ref
-    participant LLM as OpenAI 兼容 API
-    PR->>CI: PR 事件 + 你自己的 secrets
-    CI->>RW: 安装并运行（不跑你的源码）
-    RW->>PR: 读取 diff（你的 GITHUB_TOKEN）
-    RW->>LLM: 发现 → 取证 → 核验
-    RW-->>CI: pr-review.json（usage/cache/预算/判据版本）
-    RW->>PR: 一条可更新的 summary（可选行内评论）
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 ```
 
 ---
 
-## 输出
-
-| 字段 | 含义 |
-|---|---|
-| `symbol` / `symbol_status` / `symbol_reason` | 属于哪个函数/类；取不到时**给理由**（`documentation`、`hunk_header_has_no_context`…） |
-| `confidence` / `source` | 自报置信度与来源（`ai_behavior_verified` = 通过核验） |
-| `evidence` | 原文引用（必须来自已发送文本） |
-| `pending_suggestions` | 证据不足的候选（**保留可见，不静默丢弃**） |
-| `metrics` | `usage_*`、`cache_hit_rate`、`witness_blocked_count`、`units_*`、`criteria_version`、`experience_ids` |
-| `budget_report` / `omissions` | 每个切片的下场与原因 |
-
-## 配置（常用）
+## 常用配置
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `REVIEW_MODEL` / `CRITIC_MODEL` | — | 主审 / 对抗模型 |
-| `ENABLE_CRITIC` | `true` | 对抗复核（第二个模型再跑一遍） |
-| `PUBLISH_MIN_CONFIDENCE` | `0.80` | 行内评论阈值（盖章进报告，workflow 读取） |
+| `ENABLE_CRITIC` | `true` | 对抗复核（第二个模型复检） |
+| `PUBLISH_MIN_CONFIDENCE` | `0.80` | 行内评论阈值 |
 | `REPOSITORY_EVIDENCE_TOKENS` | `6000` | 证据包预算 |
-| `MAX_INPUT_TOKEN_UPPER_BOUND` | `200000` | 所有模型阶段累计完整输入的 UTF-8 字节保守上界；发送前硬拦截，不是分词器结果或账单 token |
-| `MAX_REVIEW_INPUT_TOKENS` | 空 | 旧版渲染上下文诊断上限，不限制网络请求 |
-| `MAX_REVIEW_HTTP_ATTEMPTS` | `16` | 单次 PR 审查所有 provider 共用的 HTTP 尝试上限 |
-| `MAX_REVIEW_TIMEOUT_SECONDS` | `300` | 单次 PR 审查所有 provider 共用的总时限 |
-| `UNIT_REVIEW_MAX_UNITS` | `12` | 大 PR 分片上限（0 = 关闭） |
-| `UNIT_REVIEW_WORKERS` | `4` | 单元并发（硬上限 8） |
-| `PLAYBOOK_PATH` | `knowledge/playbook.md` | 知识层 |
-| `PLAYBOOK_RECALL_K` | `5` | 每次召回条目数 |
+| `MAX_INPUT_TOKEN_UPPER_BOUND` | `200000` | 所有模型阶段累计输入的 UTF-8 字节硬上界 |
+| `MAX_REVIEW_HTTP_ATTEMPTS` / `MAX_REVIEW_TIMEOUT_SECONDS` | `16` / `300` | 单次审查跨 provider 的 HTTP 重试与总时限上限 |
+| `UNIT_REVIEW_MAX_UNITS` / `UNIT_REVIEW_WORKERS` | `12` / `4` | 大 PR 分片上限（`0`=关闭）与并发（硬上限 `8`） |
 
 ---
 
-## 部署方式
+## 质量门禁与已知边界
 
-| 方式 | 命令 | 定位 |
-|---|---|---|
-| **本地 CLI**（主推） | `ai-pr-review local` / `ai-pr-review pr <url>` | push 前自检；成本可控 |
-| **一键接入 CI**（推荐） | `ai-pr-review install OWNER/REPO` | 自动生成 pinned workflow、写 Secret、开 PR |
-| **CI 影子**（手动） | 上面的 reusable workflow，`post_inline: false` | 团队：一条 summary，不刷屏、不阻塞合并 |
-| **一次性试用** | `uvx --from git+https://github.com/HelicasECoode42/ai-pr-review ai-pr-review OWNER/REPO PR` | 不安装 |
-| **Web Console**（演示） | `uv run uvicorn src.service.app:app --port 8000` | 离线 Demo，**非对外承诺** |
-| **容器** | `docker build -t ai-pr-review . && docker run --env-file .env ai-pr-review OWNER/REPO PR` | 隔离环境（Dockerfile 待补） |
-| **VS Code 插件** | **已冻结，非受支持入口** | 源码与扩展安全审计保留；不列入当前交付 |
-
-**安全**：`reviewer_ref` 决定在**你的 CI 里、用你的 secrets** 执行哪个远端版本 → **固定 tag 或 SHA**。diff 与证据摘录会发往 `OPENAI_BASE_URL`；用 `MAX_INPUT_TOKEN_UPPER_BOUND` 设置累计请求输入上界。该上界按 UTF-8 字节计算，不是精确 token 数或账单值。`strategy_policy_store_dir` 默认留空且不会搜索当前目录；只有传入目录中的已接受、哈希匹配且符合固定模板白名单的策略才会生效。reusable runner 不会跨运行保存该目录，调用方必须自行提供可信持久化存储；哈希用于完整性校验，不是数字签名。被审仓库内容一律视为**不可信数据**。
+- **已进 CI 的门禁**：`pytest` 全量单测、`scripts/criteria_gate.py`（离线无模型判据回归）、`interface audit`、`criteria holdout`、`ruff --select E9,F63,F7,F82`。
+- **安全边界**：`reviewer_ref` 决定在调用方 CI 中执行哪个远端版本，建议固定 tag/SHA；被审仓库内容一律视为不可信数据；`strategy_policy_store_dir` 默认留空且仅校验完整性哈希与模板白名单。
+- **诚实边界（不藏）**：
+  - 暂无 `run_tests` 动态沙箱（`witness_eval` 仅覆盖纯表达式）
+  - 真实在线评测集仍小（gold 集 4 例；历史 25 PR 已接触过，不作未见测试集）
+  - VS Code 插件已冻结，非当前受支持入口；Web Console 仅作离线 Demo
 
 ---
 
-## 质量保障
+## 文档索引
 
-```mermaid
-flowchart LR
-    A[单测] --> B[criteria_gate.py<br/>离线·无模型·无网络]
-    B --> C{等价被拒?<br/>真缺陷出见证?<br/>契约外见证被阻断?}
-    C -- 否 --> D[CI 变红]
-    C -- 是 --> E[CI 通过]
-```
-
-- 测试、门禁与离线实测结果及适用边界见 [docs/STATE.md](docs/STATE.md)
-- `scripts/criteria_gate.py` — **判据回归门禁**，已进 CI，零成本
-- `ruff --select E9,F63,F7,F82` — CI 门禁
-- 真实评测：`scripts/gold_identification.py`、`scripts/agent_flow_identification.py`
-
-## 已知边界（不藏）
-
-- 没有 `run_tests` 沙箱（`witness_eval` 只覆盖纯表达式）
-- 行内评论通过可信 bot 标记按当前 head 与判据版本去重；PR 作者可用 `/ai-review dismiss` 驳回本版本候选，API 状态未知会留在发布账本中
-- 没有采纳回路（不知道评论是否被处理）
-- 真实评测集缺失（gold 集 4 例；历史 25 个 PR 已被接触过，不能当"未见测试"）
-- RSI 循环未实现（机械门禁已就绪）
-- `auto` 是 CLI/API/Web 默认路由；显式 `off` 保留旧路径兼容与对照用途，不是默认入口
-
-## 文档
-
-| 文档 | 作用 |
+| 文档 | 内容 |
 |---|---|
-| [docs/HARNESS.md](docs/HARNESS.md) | 审查规则与安全边界（规范；不作为项目排期） |
-| [docs/PRD-review-capability-v2.md](docs/PRD-review-capability-v2.md) | V2 能力目标与非目标 |
-| [docs/review-v2-development.md](docs/review-v2-development.md) | 当前执行顺序、验收条件与实验协议 |
-| [docs/STATE.md](docs/STATE.md) | 带日期、版本和边界说明的当前状态与测量结果 |
-| [docs/ADVANTAGES.md](docs/ADVANTAGES.md) | 我们强在哪、为什么 |
-| [docs/evaluation/doc-drift-issue-50-2026-12-23.md](docs/evaluation/doc-drift-issue-50-2026-12-23.md) | 文档漂移核验与最小补丁（#50）回放记录 |
-| [docs/evaluation/identification-baseline.md](https://github.com/HelicasECoode42/ai-pr-review/blob/df397d5/docs/evaluation/identification-baseline.md) | 错误识别基线：0.50 → 1.00 |
-| [docs/graph-planning-dataflow.md](docs/graph-planning-dataflow.md) | 预算/覆盖/缓存实测 |
-| [docs/error-handling-policy.md](docs/error-handling-policy.md) | 降级政策 |
-| [docs/review-guide.md](docs/review-guide.md) | 使用与判据 |
-| [docs/archive/](docs/archive/) | 历史文档（不维护） |
+| [docs/HARNESS.md](docs/HARNESS.md) | 审查规则与安全边界（规范唯一来源） |
+| [docs/STATE.md](docs/STATE.md) | 带日期的状态与实测边界 |
+| [docs/evaluation/doc-drift-issue-50-2026-12-23.md](docs/evaluation/doc-drift-issue-50-2026-12-23.md) | 文档漂移核验与 20-PR 回放报告（#50） |
+| [docs/evaluation/identification-baseline.md](https://github.com/HelicasECoode42/ai-pr-review/blob/df397d5/docs/evaluation/identification-baseline.md) | 错误识别基线：`0.50 → 1.00` |
+| [docs/failure-recovery-matrix.md](docs/failure-recovery-matrix.md) | 端到端故障与恢复矩阵 |
+| [docs/ADVANTAGES.md](docs/ADVANTAGES.md) | 差异化设计与取舍 |
+| [docs/review-v2-development.md](docs/review-v2-development.md) | 当前执行顺序与验收协议 |
