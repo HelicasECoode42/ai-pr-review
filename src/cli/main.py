@@ -676,7 +676,53 @@ def analyze(
         raise typer.Exit(code=0)
 
 
-_SUBCOMMANDS = frozenset({"local", "pr"})
+@commands_app.command("install")
+def install_workflow(
+    repo: str = typer.Argument(..., help="Target repo (OWNER/REPO or GitHub URL)."),
+    language: str = typer.Option("auto", "--language", help="Review language: auto, zh, or en."),
+    post_inline: bool = typer.Option(False, "--post-inline", help="Enable inline review comments."),
+    max_suggestions: int = typer.Option(20, "--max-suggestions", help="Max suggestions per PR."),
+    reviewer_ref: str | None = typer.Option(
+        None, "--reviewer-ref", help="Pin specific ai-pr-review commit SHA/tag (default: latest main)."
+    ),
+    direct: bool = typer.Option(False, "--direct", help="Commit directly to default branch instead of opening a PR."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print workflow YAML without modifying the repo."),
+    no_secrets: bool = typer.Option(False, "--no-secrets", help="Skip forwarding OPENAI_* env vars to repo secrets."),
+) -> None:
+    """One-command install of ai-pr-review GitHub Actions into another repository."""
+    from src.cli.install import InstallError, install_to_repo
+
+    try:
+        result = install_to_repo(
+            repo,
+            reviewer_ref=reviewer_ref,
+            language=language,
+            post_inline=post_inline,
+            max_suggestions=max_suggestions,
+            direct=direct,
+            dry_run=dry_run,
+            set_secrets=not no_secrets,
+        )
+    except InstallError as exc:
+        console.print(f"[red]Install failed:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if result.mode == "dry_run":
+        console.print(f"[bold]Dry run for {result.repo}[/bold] (pinned @{result.reviewer_ref[:12]})")
+        console.print(f"Target file: {result.workflow_path}\n")
+        console.print(result.workflow_yaml, markup=False, soft_wrap=True)
+        return
+
+    console.print(f"[green]Installed[/green] {result.workflow_path} in [bold]{result.repo}[/bold] (@{result.reviewer_ref[:12]})")
+    if result.pr_url:
+        console.print(f"PR: {result.pr_url}")
+    if result.secrets_configured:
+        console.print(f"Secrets configured: {', '.join(result.secrets_configured)}")
+    for warning in result.warnings:
+        console.print(f"[yellow]Note:[/yellow] {warning}")
+
+
+_SUBCOMMANDS = frozenset({"local", "pr", "install"})
 
 
 def main(argv: list[str] | None = None) -> None:
