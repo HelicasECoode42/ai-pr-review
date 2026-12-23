@@ -81,6 +81,22 @@ uv run python -m src.cli.main OWNER/REPO 123 --no-ai      # 只跑规则，不�
 
 没有 API key 时**自动降级为规则模式**并在报告里说明，不会静默失败。
 
+### 本地日常审查 & 一键部署（无需手动写 YAML）
+
+```bash
+# 1. 本地审当前仓库 diff（staged 或相对 main 分支，无需 GitHub PR/token）
+ai-pr-review local
+ai-pr-review local --ai --output reports/local.md
+
+# 2. 直接贴 GitHub PR 链接审查（token 失效时自动回退到 gh auth token）
+ai-pr-review pr https://github.com/OWNER/REPO/pull/123
+
+# 3. 一键把 reusable workflow + Secrets 装进任意有写权限的仓库（默认开 PR，不直推 main）
+ai-pr-review install OWNER/REPO --dry-run   # 先预览生成的工作流
+ai-pr-review install OWNER/REPO             # 自动锁最新 SHA、写 Secret、开 PR
+ai-pr-review install OWNER/REPO --direct    # 直接提交到目标仓默认分支
+```
+
 ## 放进别人的 CI（reusable workflow）
 
 ```yaml
