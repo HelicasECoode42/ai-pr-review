@@ -60,6 +60,12 @@ flowchart LR
     D --> E
 ```
 
+### 省 Token 与文档漂移核验
+
+- **Hotspot 局部切片（#49）**：`src/reviewer/two_stage.py` + `src/analyzer/context_builder.py` 在精审阶段只送对应热点切片，不再每轮重复塞入整份 diff。
+- **文档漂移核验与最小补丁（#50）**：`src/doc_drift/` 提供 repo/doc 索引（`repo_agent.py`）、PR 子 Agent 拆解（`pr_subagent.py`）、机械匹配（`matcher.py`）和最小 patch 生成（`patcher.py`），并附离线回放脚本 `scripts/doc_drift_replay.py`。
+- **本地优先 & 一键部署**：支持 `ai-pr-review local`（免 PR 自检）、`ai-pr-review pr <url>` 和 `ai-pr-review install OWNER/REPO`（自动锁 SHA、写 Secret、开 PR 接入 reusable workflow）。
+
 ---
 
 ## 快速开始（本地）
@@ -171,8 +177,9 @@ sequenceDiagram
 
 | 方式 | 命令 | 定位 |
 |---|---|---|
-| **本地 CLI**（主推） | `uv run python -m src.cli.main OWNER/REPO PR` | push 前自检；成本可控 |
-| **CI 影子**（次推） | 上面的 reusable workflow，`post_inline: false` | 团队：一条 summary，不刷屏、不阻塞合并 |
+| **本地 CLI**（主推） | `ai-pr-review local` / `ai-pr-review pr <url>` | push 前自检；成本可控 |
+| **一键接入 CI**（推荐） | `ai-pr-review install OWNER/REPO` | 自动生成 pinned workflow、写 Secret、开 PR |
+| **CI 影子**（手动） | 上面的 reusable workflow，`post_inline: false` | 团队：一条 summary，不刷屏、不阻塞合并 |
 | **一次性试用** | `uvx --from git+https://github.com/HelicasECoode42/ai-pr-review ai-pr-review OWNER/REPO PR` | 不安装 |
 | **Web Console**（演示） | `uv run uvicorn src.service.app:app --port 8000` | 离线 Demo，**非对外承诺** |
 | **容器** | `docker build -t ai-pr-review . && docker run --env-file .env ai-pr-review OWNER/REPO PR` | 隔离环境（Dockerfile 待补） |
@@ -215,6 +222,7 @@ flowchart LR
 | [docs/review-v2-development.md](docs/review-v2-development.md) | 当前执行顺序、验收条件与实验协议 |
 | [docs/STATE.md](docs/STATE.md) | 带日期、版本和边界说明的当前状态与测量结果 |
 | [docs/ADVANTAGES.md](docs/ADVANTAGES.md) | 我们强在哪、为什么 |
+| [docs/evaluation/doc-drift-issue-50-2026-12-23.md](docs/evaluation/doc-drift-issue-50-2026-12-23.md) | 文档漂移核验与最小补丁（#50）回放记录 |
 | [docs/evaluation/identification-baseline.md](https://github.com/HelicasECoode42/ai-pr-review/blob/df397d5/docs/evaluation/identification-baseline.md) | 错误识别基线：0.50 → 1.00 |
 | [docs/graph-planning-dataflow.md](docs/graph-planning-dataflow.md) | 预算/覆盖/缓存实测 |
 | [docs/error-handling-policy.md](docs/error-handling-policy.md) | 降级政策 |
