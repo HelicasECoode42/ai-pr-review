@@ -1067,3 +1067,125 @@ def build_review_context(
         coverage_summary=coverage_summary,
         rendered_head_ranges=rendered_ranges,
     )
+
+
+def _hunk_distance_to_range(hunk, start_line: int, end_line: int) -> int:
+    """Line distance from a diff hunk's HEAD span to [start_line, end_line]."""
+    hunk_start = hunk.new_start
+    hunk_end = hunk.new_start + max(hunk.new_count - 1, 0)
+    if hunk_end < start_line:
+        return start_line - hunk_end
+    if hunk_start > end_line:
+        return hunk_start - end_line
+    return 0
+
+
+def slice_context_for_hotspot(
+    files: list[ChangedFile],
+    hotspot: dict,
+    max_tokens: int = 2000,
+) -> str:
+    """Build a bounded deep-review context for a single triage hotspot.
+
+    Includes a compact 1-line index of all changed files followed by only the
+    target hotspot file's diff hunks (prioritized around start_line..end_line),
+    strictly bounded by `max_tokens`.
+    """
+    if max_tokens <= 0:
+        return ""
+
+    target_path = str(hotspot.get("file_path") or "")
+    raw_start = hotspot.get("start_line")
+    raw_end = hotspot.get("end_line")
+    start_line = raw_start if isinstance(raw_start, int) and raw_start > 0 else 1
+    end_line = raw_end if isinstance(raw_end, int) and raw_end >= start_line else start_line
+
+    # 1) Compact 1-line index of all changed files (identical across hotspots for prefix reuse).
+    index_lines = [f"## Changed files index ({len(files)} files)"]
+    target_file: ChangedFile | None = None
+    for changed in files:
+        if changed.filename == target_path:
+            target_file = changed
+        status_label = (
+            changed.status.value if isinstance(changed.status, FileStatus) else str(changed.status)
+        )
+        hunks = parse_file_hunks(changed) if changed.patch else []
+        if hunks:
+            spans = ", ".join(
+                f"L{h.new_start}-{h.new_start + max(h.new_count - 1, 0)}" for h in hunks[:4]
+            )
+            if len(hunks) > 4:
+                spans += f", +{len(hunks) - 4} more"
+            hunk_note = f" | hunks: {spans}"
+        else:
+            hunk_note = " | no patch"
+        index_lines.append(
+            f"- {changed.filename} ({status_label}): +{changed.additions}/-{changed.deletions}{hunk_note}"
+        )
+
+    index_budget = max(1, max_tokens // 3) if target_file is not None else max_tokens
+    index_text, _, _ = truncate_to_token_budget("\n".join(index_lines), index_budget)
+
+    # 2) Target hotspot file hunks, prioritized by proximity to [start_line, end_line].
+    header = f"\n\n## Hotspot file diff: {target_path} (focus L{start_line}-L{end_line})\n"
+    if target_file is None:
+        body = "(hotspot file not found in PR diff)"
+        combined = index_text + header + body
+        fitted, _, _ = truncate_to_token_budget(combined, max_tokens)
+        return fitted
+
+    if not target_file.patch:
+        body = "(no textual patch available for hotspot file)"
+        combined = index_text + header + body
+        fitted, _, _ = truncate_to_token_budget(combined, max_tokens)
+        return fitted
+
+    target_hunks = parse_file_hunks(target_file)
+    if not target_hunks:
+        combined = index_text + header + target_file.patch
+        fitted, _, _ = truncate_to_token_budget(combined, max_tokens)
+        return fitted
+
+    ranked = sorted(
+        enumerate(target_hunks),
+        key=lambda pair: (
+            0 if _hunk_distance_to_range(pair[1], start_line, end_line) <= 20 else 1,
+            _hunk_distance_to_range(pair[1], start_line, end_line),
+            pair[0],
+        ),
+    )
+
+    prefix = index_text + header
+    prefix_tokens = count_tokens(prefix)
+    if prefix_tokens >= max_tokens:
+        fitted, _, _ = truncate_to_token_budget(prefix, max_tokens)
+        return fitted
+
+    selected_parts: list[str] = []
+    omitted_count = 0
+    for idx, (_orig_i, hunk) in enumerate(ranked):
+        hunk_text = hunk.raw
+        candidate_body = "\n".join(selected_parts + [hunk_text])
+        if count_tokens(prefix + candidate_body) <= max_tokens:
+            selected_parts.append(hunk_text)
+        elif idx == 0:
+            # First (closest) hunk exceeds remaining budget: truncate it explicitly.
+            remaining = max(0, max_tokens - prefix_tokens)
+            clipped, _, _ = truncate_to_token_budget(hunk_text, remaining)
+            if clipped:
+                selected_parts.append(clipped)
+            omitted_count += len(ranked) - 1
+            break
+        else:
+            omitted_count += 1
+
+    if omitted_count > 0:
+        note = f"\n...[omitted {omitted_count} additional hunk(s) in {target_path} due to hotspot token budget]"
+        candidate_body = "\n".join(selected_parts) + note
+        if count_tokens(prefix + candidate_body) <= max_tokens:
+            return prefix + candidate_body
+
+    result = prefix + "\n".join(selected_parts)
+    if count_tokens(result) > max_tokens:
+        result, _, _ = truncate_to_token_budget(result, max_tokens)
+    return result

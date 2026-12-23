@@ -1,10 +1,20 @@
-"""Bounded triage/deep review with explicit coverage and failure states."""
+"""Explicit legacy/control two-stage triage+deep review with bounded hotspot slicing.
+
+Primary deep cross-file review converges on `grounded_review` / `unit_review`.
+This path is retained strictly for explicit `--two-stage` compatibility and
+ReviewBench baseline comparison (see HARNESS H1).
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from src.analyzer.context_builder import ReviewContext, build_review_context
+from src.analyzer.context_builder import (
+    ReviewContext,
+    build_review_context,
+    slice_context_for_hotspot,
+    truncate_to_token_budget,
+)
 from src.models import ChangedFile, PullRequest, ReviewSuggestion, RiskFinding, Severity
 from src.reviewer.deep_review import run_deep_review
 from src.reviewer.model_payload import parse_model_payload
@@ -34,6 +44,7 @@ def two_stage_review(
     language: str = "en",
     review_context: ReviewContext | None = None,
     prompt_addendum: str = "",
+    hotspot_max_tokens: int = 2000,
 ) -> TwoStageResult:
     # Rule conclusions never enter primary review, including triage or fallback.
     ctx = review_context if review_context is not None else build_review_context(pr, files)
@@ -59,7 +70,13 @@ def two_stage_review(
         return TwoStageResult(payload.summary, payload.risk_level, suggestions, stages=stages)
     suggestions = []
     for hotspot in hotspots[:5]:
-        result = run_deep_review(hotspot, ctx.text, provider, language, prompt_addendum)
+        if files:
+            hotspot_ctx = slice_context_for_hotspot(
+                files, hotspot, max_tokens=hotspot_max_tokens
+            )
+        else:
+            hotspot_ctx, _, _ = truncate_to_token_budget(ctx.text, hotspot_max_tokens)
+        result = run_deep_review(hotspot, hotspot_ctx, provider, language, prompt_addendum)
         suggestions.extend(result.suggestions)
         stages.append(
             {

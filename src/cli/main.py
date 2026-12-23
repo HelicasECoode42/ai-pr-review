@@ -103,7 +103,7 @@ def analyze(
     use_ai: bool = typer.Option(True, "--ai/--no-ai", help="Call AI model for review."),
     two_stage: bool = typer.Option(
         False, "--two-stage",
-        help="Force two-stage Agent review; with --agent-mode off, use legacy two-stage.",
+        help="Force explicit legacy/control two-stage review (primary deep review uses grounded/unit path).",
     ),
     review_mode: str = typer.Option(
         "full_pr", "--review-mode",
