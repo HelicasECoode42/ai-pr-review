@@ -675,7 +675,7 @@ def test_same_empty_query_reuses_no_evidence_outcome_for_another_obligation(repo
         "tool": "search", "symbol": "absent_helper_xyz", "side": "head",
     }
     report, _ = run(repo, [
-        {**candidate(), "intent_hypotheses": hypotheses,
+        {"intent_hypotheses": hypotheses,
          "context_requests": [{**request, "hypothesis_id": "H1", "missing_id": "first"}]},
         {**candidate(), "intent_hypotheses": hypotheses},
         {"missing_evidence_requests": [{
@@ -902,7 +902,14 @@ def test_discovery_budget_stop_keeps_same_round_candidates_pending(repo):
                 return json.dumps({
                     **candidate(),
                     "intent_hypotheses": planned_hypotheses(),
-                    "context_requests": intent_search_request(),
+                    "context_requests": [{
+                        "hypothesis_id": "H1",
+                        "purpose": "Read helper definition",
+                        "tool": "read",
+                        "path": "helper.py",
+                        "line": 1,
+                        "side": "head",
+                    }],
                 })
             raise AssertionError("the shared request budget must deny before another send")
 
@@ -1134,10 +1141,12 @@ def test_unbound_legacy_context_request_does_not_touch_snapshot(repo):
         {**candidate(), "context_requests": [
             {"tool": "search", "symbol": "render", "side": "head"}
         ]},
-        candidate(), verdict(),
+        verdict(),
     ])
 
-    assert len(provider.calls) == 3
+    # Unbound requests add no evidence and provisional candidates already exist,
+    # so discovery early-stops after 1 call + 1 verification call.
+    assert len(provider.calls) == 2
     assert report.repository_context["intent_plan"]["tasks"][0]["status"] == "unbound_task"
     assert report.repository_context["requests"] == []
     assert len(report.suggestions) == 1
@@ -2506,7 +2515,9 @@ def test_grounded_critic_publication_cap_preserves_candidate_ids(tmp_path):
                  "suggestions": findings}
 
     def verification(_system, prompt):
-        source = json.loads(prompt.split("\n## Changed diff\n", 1)[0])
+        source, _ = json.JSONDecoder().raw_decode(
+            prompt.split("\n## Candidates\n", 1)[1].lstrip()
+        )
         items = []
         for entry in source["candidates"]:
             index = entry["candidate_id"]
@@ -2725,3 +2736,100 @@ def test_callee_contracts_add_the_called_definition():
         file_path="parser.rb", line=2, severity="medium", confidence=.6,
         title="t", reason="r", recommendation=""))
     assert ("stream.rb", 2, "candidate_callee_contract") in added
+
+
+def test_discovery_and_verification_prompts_keep_prefix_stable_for_caching(repo):
+    """Static diff and append-only evidence must precede dynamic tail blocks."""
+    read_helper = {
+        "hypothesis_id": "H1",
+        "purpose": "Read helper definition",
+        "tool": "read",
+        "path": "helper.py",
+        "line": 1,
+        "side": "head",
+    }
+    read_existing = {
+        "hypothesis_id": "H1",
+        "purpose": "Re-read changed definition in users.py",
+        "tool": "read",
+        "path": "users.py",
+        "line": 1,
+        "side": "head",
+    }
+    report, provider = run(repo, [
+        {"intent_hypotheses": planned_hypotheses(), "context_requests": [read_helper]},
+        {**candidate(), "intent_hypotheses": planned_hypotheses()},
+        {"items": [], "context_requests": [read_existing]},
+        verdict(),
+    ])
+
+    disc0, disc1 = provider.calls[0][1], provider.calls[1][1]
+    assert disc0.index("## Frozen repository evidence") < disc0.index(
+        "## Available intent source references"
+    )
+    assert disc1.index("## Frozen repository evidence") < disc1.index(
+        "## Available intent source references"
+    )
+    assert disc1.index("## Available intent source references") < disc1.index(
+        "## Current intent hypothesis plan"
+    )
+    # Round 1 must preserve the entire Round 0 prefix up to the closing bracket of excerpts.
+    marker = '], "omitted":'
+    excerpts_prefix = disc0[: disc0.index(marker)]
+    assert disc1.startswith(excerpts_prefix)
+
+    ver0, ver1 = provider.calls[2][1], provider.calls[3][1]
+    assert ver0.index("## Changed diff") < ver0.index("## Frozen repository evidence")
+    assert ver0.index("## Frozen repository evidence") < ver0.index("## Candidates")
+    assert ver0.index("## Candidates") < ver0.index(
+        "## Intent hypotheses (untrusted, evidence-linked annotations only)"
+    )
+    # Promoting an already-rendered excerpt must not mutate bytes inside the cached prefix.
+    ver_prefix = ver0[: ver0.index("\n## Candidates\n")]
+    assert ver1.startswith(ver_prefix)
+    # Audit/excerpts still retain the promoted kind for eviction protection.
+    assert any(
+        e["path"] == "users.py" and e["kind"] == "requested_definition"
+        for e in report.repository_context["excerpts"]
+    )
+
+
+def test_discovery_no_new_evidence_early_stops_with_provisional_candidates(repo):
+    absent = {
+        "hypothesis_id": "H1",
+        "purpose": "Find nonexistent helper",
+        "tool": "search",
+        "symbol": "definitely_absent_symbol_48",
+        "side": "head",
+    }
+    report, provider = run(repo, [
+        {**candidate(), "intent_hypotheses": planned_hypotheses(), "context_requests": [absent]},
+        verdict(),
+    ])
+
+    assert len(provider.calls) == 2  # 1 discovery (early-stopped) + 1 verification
+    assert report.metrics["discovery_request_count"] == 1
+    assert report.repository_context["intent_plan"]["status"] == "partial"
+    assert any(
+        entry.get("early_stopped_reason") == "no_new_evidence"
+        for entry in report.repository_context["discovery_trace"]
+    )
+    assert len(report.suggestions) == 1
+
+
+def test_verification_no_new_evidence_early_stops_when_inline_verdicts_complete(repo):
+    absent = {
+        "hypothesis_id": "H1",
+        "purpose": "Find nonexistent helper during verify",
+        "tool": "search",
+        "symbol": "definitely_absent_verify_48",
+        "side": "head",
+    }
+    report, provider = run(repo, [
+        {**candidate(), "intent_hypotheses": planned_hypotheses()},
+        {**verdict(), "context_requests": [absent]},
+    ])
+
+    assert len(provider.calls) == 2  # 1 discovery + 1 verification (early-stopped)
+    assert "verification_no_new_evidence" in report.repository_context["intent_plan"]["errors"]
+    assert len(report.suggestions) == 1

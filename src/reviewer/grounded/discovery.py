@@ -216,14 +216,15 @@ def run_intent_discovery(run: GroundedRun):
         # that choice so this path never rewrites prompt text by matching strings.
         # Order matters for provider prefix caching: everything identical across
         # this run's calls (knowledge, invariants) goes first, then the diff, then
-        # evidence. The addendum was previously dropped on this path entirely.
+        # append-only frozen evidence, and finally dynamic per-round tail blocks
+        # (available_sources, intent_plan, round notices).
         prompt = (run.prompt_addendum + "\n" if run.prompt_addendum else "") + build_user_prompt(
             run.context.text, run.max_suggestions, run.language, cross_file_evidence=True
         )
+        prompt += "\n## Frozen repository evidence\n" + run.bundle.render()
         prompt += "\n## Available intent source references\n" + json.dumps(
             sorted(run.available_sources), ensure_ascii=False
         )
-        prompt += "\n## Frozen repository evidence\n" + run.bundle.render()
         if run.intent_plan is not None:
             prompt += "\n## Current intent hypothesis plan\n" + json.dumps(
                 run.intent_plan, ensure_ascii=False
@@ -333,7 +334,20 @@ def run_intent_discovery(run: GroundedRun):
             )
             if not newly_added:
                 force_final_reason = "no_new_evidence"
-            run.intent_plan["status"] = "evidence_collected" if newly_added else "partial"
+                run.intent_plan["status"] = "partial"
+                if deferred_candidate_payload is not None:
+                    payload = deferred_candidate_payload
+                    run.discovery_trace.append({
+                        "round": round_index,
+                        "context_request_count": 0,
+                        "early_stopped_reason": "no_new_evidence",
+                        "retained_provisional_candidates": len(
+                            deferred_candidate_payload.suggestions
+                        ),
+                    })
+                    break
+            else:
+                run.intent_plan["status"] = "evidence_collected"
             continue
         if requests:
             if run.intent_plan is None:
