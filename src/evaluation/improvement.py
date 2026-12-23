@@ -840,6 +840,7 @@ def replay_candidate(
                             canonical_bytes(arm_policy.model_dump())
                         ).hexdigest(),
                     )
+                budget_snapshot = request_budget.snapshot()
                 arm_record = {
                     "case_id": item["case_id"],
                     "status": "success",
@@ -847,7 +848,7 @@ def replay_candidate(
                     "audit_sha256": hashlib.sha256(canonical_bytes(audit)).hexdigest(),
                     "request_count": audit["request_count"],
                     "http_attempts": getattr(provider, "http_attempts", None),
-                    "request_budget": request_budget.snapshot(),
+                    "request_budget": budget_snapshot,
                     "token_usage": audit["token_usage"],
                     "cost_usd": audit["cost_usd"],
                     "input_coverage": audit["input_coverage"],
@@ -855,7 +856,7 @@ def replay_candidate(
                 }
                 execution = {
                     "http_attempts": getattr(provider, "http_attempts", None),
-                    "request_budget": request_budget.snapshot(),
+                    "request_budget": budget_snapshot,
                 }
                 detail_path = output_dir / arm / f"{item['case_id']}.json"
                 _write_json(
